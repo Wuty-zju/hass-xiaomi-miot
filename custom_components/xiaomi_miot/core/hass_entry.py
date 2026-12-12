@@ -30,7 +30,6 @@ class HassEntry:
         self.mac_to_did = {}
         self.did_to_unique = {}
         self.clouds: dict[CloudSid, Optional[MiotCloud]] = {}
-        self.local_gateway = None
         self._cloud_lock = asyncio.Lock()
         self.cloud_devices = None
         self._cloud_devices_lock = asyncio.Lock()
