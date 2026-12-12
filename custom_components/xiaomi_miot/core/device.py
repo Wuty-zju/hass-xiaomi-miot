@@ -180,6 +180,7 @@ class Device(CustomConfigHelper):
     _local_state = None
     _cloud_fails = 0
     _cloud_state = None
+    _lan_check_fails = 0
     _proxy_device = None
     _miot_mapping = None
     _exclude_miot_services = None
@@ -204,6 +205,10 @@ class Device(CustomConfigHelper):
     async def async_init(self):
         if not self.cloud_only:
             self.local = MiotDevice.from_device(self)
+        # must be set before get_spec(), which builds the converters
+        self._exclude_miot_services = self.custom_config_list('exclude_miot_services', [])
+        self._exclude_miot_properties = self.custom_config_list('exclude_miot_properties', [])
+        self._unreadable_properties = self.custom_config_bool('unreadable_properties')
         spec = await self.get_spec()
         if spec and self.local and not self.cloud_only:
             self.miio2miot = Miio2MiotHelper.from_model(self.hass, self.model, spec)
@@ -218,10 +223,6 @@ class Device(CustomConfigHelper):
                 self.local = parent.local
                 self._proxy_device = parent if self.local else None
                 self.log.info('Proxy local device: %s', self.local)
-
-        self._exclude_miot_services = self.custom_config_list('exclude_miot_services', [])
-        self._exclude_miot_properties = self.custom_config_list('exclude_miot_properties', [])
-        self._unreadable_properties = self.custom_config_bool('unreadable_properties')
 
         if not self.coordinators:
             await self.init_coordinators()
@@ -1012,6 +1013,7 @@ class Device(CustomConfigHelper):
                         results.extend(res)
                 self.available = True
                 self._local_fails = 0
+                self._lan_check_fails = 0
                 self._local_state = True
                 self.miot_results.updater = 'local'
                 results = self.normalize_miot_results(results)
@@ -1064,10 +1066,19 @@ class Device(CustomConfigHelper):
                 if results is None:
                     raise MiCloudException('Cloud API returned None response, possible timeout or empty data')
                 if check_lan and self.local:
-                    await self.local.async_info()
-                if self._cloud_state is False:
+                    try:
+                        await self.local.async_info()
+                        self._lan_check_fails = 0
+                    except (DeviceException, OSError) as exc:
+                        self._lan_check_fails += 1
+                        fails = self._lan_check_fails
+                        log = self.log.info if fails < 3 else self.log.warning if fails == 3 else self.log.debug
+                        log('%s: LAN check failed %s times: %s', self.name, fails, exc)
+                else:
+                    self._lan_check_fails = 0
+                self.available = self._lan_check_fails < 3
+                if self._cloud_state is False and self.available:
                     self.log.info('Cloud request succeeded again after %s failures, marking available', self._cloud_fails)
-                self.available = True
                 self._cloud_fails = 0
                 self._cloud_state = True
                 results = self.normalize_miot_results(results)
