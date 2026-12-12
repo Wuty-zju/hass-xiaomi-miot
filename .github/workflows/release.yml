@@ -27,7 +27,7 @@ jobs:
       - name: Checkout the released tag
         uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.release.tag_name || inputs.tag }}
+          ref: refs/tags/${{ github.event.release.tag_name || inputs.tag }}
           persist-credentials: false
 
       - name: Validate release version
@@ -71,5 +71,4 @@ jobs:
           gh release upload "${RELEASE_TAG}" \
             "${ASSET_PATH}" \
             "${ASSET_PATH}.sha256" \
-            --clobber \
             --repo "${GITHUB_REPOSITORY}"
