@@ -1,8 +1,12 @@
 import json
 from datetime import time
+from unittest.mock import AsyncMock, Mock
+
+import pytest
 
 from custom_components.xiaomi_miot.core.converters import MiotActionConv
 from custom_components.xiaomi_miot.core.device_customizes import DEVICE_CUSTOMIZES
+from custom_components.xiaomi_miot.vacuum import MiotOv42glVacuumEntity
 
 MODEL = "xiaomi.vacuum.ov42gl"
 
@@ -28,9 +32,7 @@ def test_noisy_internal_properties_are_excluded(make_device, load_miot_spec):
         for c in device.converters
         if getattr(c, "prop", None) is not None
     }
-    # `order_clean` and `base_station_working_status` are deliberately NOT in this list
-    # anymore: they now have dedicated converters (schedule/base-station-activity, see
-    # test_xiaomi_vacuum_ov42gl_map.py) instead of being fully excluded.
+    # The vacuum entity handles order_clean; base station activity has its own converter.
     for excluded in [
         "common_params", "vacuum_route", "room_information",
         "fault_ids", "vacuum_frameware_version", "map_complete_dialog",
@@ -86,43 +88,49 @@ def test_last_clean_time_is_customized_as_timestamp(make_device, load_miot_spec)
     assert prop is not None
 
 
-def test_dnd_schedule_decode_matches_confirmed_hardware_samples(make_device, load_miot_spec):
+@pytest.fixture
+def vacuum(make_device, load_miot_spec):
     device = model_device(make_device, load_miot_spec)
-    # Two independently-confirmed raw values captured against the real Xiaomi Home
-    # app for xiaomi.vacuum.ov42gl (enable_time_period, siid 11 piid 2):
-    #   21:00-07:00 -> 352323328 (0x15000700)
-    #   21:05-07:06 -> 352651014 (0x15050706)
+
+    def add_entities(entities, **kwargs):
+        for entity in entities:
+            entity.async_write_ha_state = Mock()
+
+    device.entry.adders.update(dict.fromkeys(("time", "switch", "select"), add_entities))
+    entity = MiotOv42glVacuumEntity({"device": device, "name": "Vacuum"}, device.spec.get_service("vacuum"))
+    entity._async_read_raw_property = AsyncMock()
+    entity.async_set_miot_property = AsyncMock(return_value=Mock(is_success=True))
+    return entity
+
+
+async def test_dnd_schedule_decode_matches_confirmed_hardware_samples(vacuum):
+    # Confirmed Xiaomi Home samples for enable_time_period (siid 11, piid 2).
     for raw, start, end in [
         (352323328, time(21, 0), time(7, 0)),
         (352651014, time(21, 5), time(7, 6)),
     ]:
-        payload = device.decode({"siid": 11, "piid": 2, "value": raw})
-        assert payload["time.dnd_start"] == start
-        assert payload["time.dnd_end"] == end
+        vacuum._async_read_raw_property.return_value = raw
+        await vacuum._async_setup_dnd_entities()
+        vacuum._async_read_raw_property.assert_awaited_with(11, 2)
+        assert vacuum._subs["dnd_start"].native_value == start
+        assert vacuum._subs["dnd_end"].native_value == end
 
 
-def test_dnd_schedule_write_preserves_the_other_half(make_device, load_miot_spec):
-    device = model_device(make_device, load_miot_spec)
+async def test_dnd_schedule_write_preserves_the_other_half(vacuum):
+    vacuum._async_read_raw_property.return_value = pack_value(21, 5, 7, 6)
+    await vacuum._async_setup_dnd_entities()
+    await vacuum._subs["dnd_start"].async_set_value(time(22, 30))
+    vacuum.async_set_miot_property.assert_awaited_with(11, 2, pack_value(22, 30, 7, 6))
 
-    device.props["time.dnd_end"] = time(7, 6)
-    payload = device.encode({"time.dnd_start": time(22, 30)})
-    assert payload["params"] == [
-        {"did": device.did, "siid": 11, "piid": 2, "value": pack_value(22, 30, 7, 6)},
-    ]
-
-    device.props["time.dnd_start"] = time(22, 30)
-    payload = device.encode({"time.dnd_end": time(6, 15)})
-    assert payload["params"] == [
-        {"did": device.did, "siid": 11, "piid": 2, "value": pack_value(22, 30, 6, 15)},
-    ]
+    await vacuum._subs["dnd_end"].async_set_value(time(6, 15))
+    vacuum.async_set_miot_property.assert_awaited_with(11, 2, pack_value(22, 30, 6, 15))
 
 
-def test_dnd_schedule_write_defaults_missing_sibling_to_midnight(make_device, load_miot_spec):
-    device = model_device(make_device, load_miot_spec)
-    payload = device.encode({"time.dnd_start": time(22, 30)})
-    assert payload["params"] == [
-        {"did": device.did, "siid": 11, "piid": 2, "value": pack_value(22, 30, 0, 0)},
-    ]
+async def test_dnd_schedule_write_defaults_missing_sibling_to_midnight(vacuum):
+    vacuum._async_read_raw_property.return_value = None
+    await vacuum._async_setup_dnd_entities()
+    await vacuum._subs["dnd_start"].async_set_value(time(22, 30))
+    vacuum.async_set_miot_property.assert_awaited_once_with(11, 2, pack_value(22, 30, 0, 0))
 
 
 def test_fault_conv_translates_confirmed_codes(make_device, load_miot_spec):
@@ -164,54 +172,53 @@ CONFIRMED_ORDER_CLEAN_SAMPLE = {
 }
 
 
-def test_schedule_decode_matches_confirmed_hardware_sample(make_device, load_miot_spec):
-    device = model_device(make_device, load_miot_spec)
-    raw = json.dumps(CONFIRMED_ORDER_CLEAN_SAMPLE)
-    payload = device.decode({"siid": 2, "piid": 19, "value": raw})
-
-    assert payload["switch.schedule_enabled"] is True
-    assert payload["time.schedule_time"] == time(9, 46)
-    assert payload["select.schedule_mode"] == "Sweep"
-    assert payload["switch.schedule_day_monday"] is True
-    assert payload["switch.schedule_day_wednesday"] is True
-    assert payload["switch.schedule_day_friday"] is True
-    assert payload["switch.schedule_day_sunday"] is False
-    assert payload["switch.schedule_day_tuesday"] is False
+async def setup_schedule(vacuum, data=CONFIRMED_ORDER_CLEAN_SAMPLE):
+    vacuum._async_read_raw_property.return_value = json.dumps(data)
+    await vacuum._async_setup_schedule_entities()
+    vacuum._async_read_raw_property.assert_awaited_once_with(2, 19)
+    return vacuum._subs
 
 
-def test_schedule_mode_options_available_for_select_entity(make_device, load_miot_spec):
-    device = model_device(make_device, load_miot_spec)
-    conv = next(c for c in device.converters if c.full_name == "select.schedule_mode")
-    assert conv.options == ["Sweep", "Mop", "Sweep Mop", "Sweep Before Mopping"]
+def written_schedule(vacuum):
+    vacuum.async_set_miot_property.assert_awaited_once()
+    siid, piid, raw = vacuum.async_set_miot_property.await_args.args
+    assert (siid, piid) == (2, 19)
+    return json.loads(raw)
 
 
-def test_schedule_day_toggle_preserves_the_rest_of_the_schedule(make_device, load_miot_spec):
-    device = model_device(make_device, load_miot_spec)
-    device.props["order_clean_raw"] = dict(CONFIRMED_ORDER_CLEAN_SAMPLE)
+async def test_schedule_decode_matches_confirmed_hardware_sample(vacuum):
+    subs = await setup_schedule(vacuum)
+    assert subs["schedule_enabled"].is_on is True
+    assert subs["schedule_time"].native_value == time(9, 46)
+    assert subs["schedule_mode"].current_option == "Sweep"
+    assert subs["schedule_day_monday"].is_on is True
+    assert subs["schedule_day_wednesday"].is_on is True
+    assert subs["schedule_day_friday"].is_on is True
+    assert subs["schedule_day_sunday"].is_on is False
+    assert subs["schedule_day_tuesday"].is_on is False
 
-    payload = device.encode({"switch.schedule_day_tuesday": True})
-    written = json.loads(payload["params"][0]["value"])
-    assert written["week"] == [170 | 16]  # adds Tuesday's bit, keeps Mon/Wed/Fri/flag
-    assert written["on"] == [1]
-    assert written["time"] == [2350]
-    assert written["clean_conf"] == [{"mode": 1, "mop": 1}]
+
+async def test_schedule_mode_options_available_for_select_entity(vacuum):
+    subs = await setup_schedule(vacuum)
+    assert subs["schedule_mode"].options == ["Sweep", "Mop", "Sweep Mop", "Sweep Before Mopping"]
 
 
-def test_schedule_turning_off_the_last_day_clears_the_week_bitmask(make_device, load_miot_spec):
-    device = model_device(make_device, load_miot_spec)
-    device.props["order_clean_raw"] = {
-        "id": [1], "on": [1], "week": [128 | 32], "time": [0],
-        "clean_conf": [{"mode": 1, "mop": 1}],
+async def test_schedule_day_toggle_preserves_the_rest_of_the_schedule(vacuum):
+    subs = await setup_schedule(vacuum)
+    await subs["schedule_day_tuesday"].async_turn_on()
+    assert written_schedule(vacuum) == {**CONFIRMED_ORDER_CLEAN_SAMPLE, "week": [170 | 16]}
+
+
+async def test_schedule_turning_off_the_last_day_clears_the_week_bitmask(vacuum):
+    data = {**CONFIRMED_ORDER_CLEAN_SAMPLE, "week": [128 | 32]}
+    subs = await setup_schedule(vacuum, data)
+    await subs["schedule_day_monday"].async_turn_off()
+    assert written_schedule(vacuum) == {**data, "week": [0]}
+
+
+async def test_schedule_mode_write_preserves_unknown_mop_field(vacuum):
+    subs = await setup_schedule(vacuum)
+    await subs["schedule_mode"].async_select_option("Sweep Mop")
+    assert written_schedule(vacuum) == {
+        **CONFIRMED_ORDER_CLEAN_SAMPLE, "clean_conf": [{"mode": 3, "mop": 1}],
     }
-    payload = device.encode({"switch.schedule_day_monday": False})
-    written = json.loads(payload["params"][0]["value"])
-    assert written["week"] == [0]
-
-
-def test_schedule_mode_write_preserves_unknown_mop_field(make_device, load_miot_spec):
-    device = model_device(make_device, load_miot_spec)
-    device.props["order_clean_raw"] = dict(CONFIRMED_ORDER_CLEAN_SAMPLE)
-
-    payload = device.encode({"select.schedule_mode": "Sweep Mop"})
-    written = json.loads(payload["params"][0]["value"])
-    assert written["clean_conf"] == [{"mode": 3, "mop": 1}]
