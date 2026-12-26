@@ -1688,8 +1688,9 @@ class Device(CustomConfigHelper):
             }
             if gby:
                 kws['group'] = gby
-            if prop_attr := properties.get(f'{typ}.{key}'):
+            if isinstance(properties, dict) and (prop_attr := properties.get(f'{typ}.{key}')):
                 # Keep the API status and source time for explicitly mapped records.
+                spec = self.spec
                 try:
                     response = await self.cloud.async_get_user_device_data(
                         self.did, key, typ, raw=True, **kws,
@@ -1697,6 +1698,8 @@ class Device(CustomConfigHelper):
                 except (MiCloudException, aiohttp.ClientError, OSError):
                     response = None
                     self.log.debug('Cloud property record request failed: %s', prop_attr)
+                if self.spec is not spec:
+                    return {}  # The device was unloaded during the request.
                 self._update_cloud_property(prop_attr, response)
                 continue
             rdt = await self.cloud.async_get_user_device_data(self.did, key, typ, **kws) or []
@@ -1735,7 +1738,7 @@ class Device(CustomConfigHelper):
             observation = latest_cloud_property(response.get('result'), now, prop.value_range)
             if not observation:
                 self.log.debug('No unambiguous valid cloud property record: %s', attr)
-        elif response is not None:
+        elif response:
             self.log.warning('Invalid cloud property record response: %s', attr)
         observations = self.data.setdefault('_cloud_record_observations', {})
         previous = observations.get(attr)
