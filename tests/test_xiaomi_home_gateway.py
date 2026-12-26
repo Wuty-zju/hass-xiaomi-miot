@@ -65,7 +65,8 @@ async def test_borrowing_uses_existing_memory_qualification_and_expected_generat
 
 
 @pytest.mark.parametrize('change', ['uid', 'region', 'home_owner', 'group', 'unloaded',
-                                   'generation', 'ready_generation', 'client', 'route', 'groups'])
+                                   'generation', 'ready_generation', 'client', 'route', 'groups',
+                                   'missing_routes', 'missing_clients'])
 async def test_borrowed_snapshot_revokes_identity_session_and_runtime_changes(borrowed, change):
     backend, local, client, entry, loader, fingerprint = borrowed
     snapshot = await backend.qualify(SCENE)
@@ -79,10 +80,26 @@ async def test_borrowed_snapshot_revokes_identity_session_and_runtime_changes(bo
     elif change == 'client': client._mips_local.clear()
     elif change == 'route': client._scene_routes.clear()
     elif change == 'groups': client._scene_routes[GROUP].scene_ids = frozenset()
+    elif change == 'missing_routes': client._scene_routes = None
+    elif change == 'missing_clients': backend.hass.data['xiaomi_home']['miot_clients'] = None
     assert not snapshot.available(SCENE)
     with pytest.raises(GatewayUnavailable):
         await snapshot.run(SCENE)
     local._MipsLocalClient__request_external.assert_not_called()
+
+
+async def test_close_during_verification_cannot_grant_a_snapshot(borrowed):
+    backend, local, client, entry, loader, fingerprint = borrowed
+    integration = loader.return_value
+
+    async def unload(*args):
+        await backend.close()
+        return integration
+
+    loader.side_effect = unload
+    with pytest.raises(GatewayUnavailable):
+        await backend.qualify(SCENE)
+    assert not backend._compatible
 
 
 @pytest.mark.parametrize('version,fingerprint_ok', [('v0.5.0', True), ('v9.0.0', True),
@@ -112,7 +129,10 @@ async def test_subscriptions_belong_to_adapter_and_not_transport(borrowed):
     local.close.assert_not_awaited()
 
 
-@pytest.mark.parametrize('reply', ['[]', '{"error":null}', '{"result":{"code":true}}', 'not-json'])
+@pytest.mark.parametrize('reply', [
+    '[]', '{"error":null}', '{"code":false,"result":{"code":0}}',
+    '{"result":{"code":true}}', '{"result":{"code":1,"error":null}}', 'not-json',
+])
 async def test_invalid_borrowed_reply_is_unknown_and_not_replayed(borrowed, reply):
     backend, local, client, entry, loader, fingerprint = borrowed
     snapshot = await backend.qualify(SCENE)

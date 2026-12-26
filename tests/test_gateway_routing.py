@@ -142,15 +142,22 @@ async def test_connection_revocation_changes_route_and_wakes_one_reader(buttons)
     assert backend.qualify.await_count <= 2
 
 
-async def test_different_homes_progress_and_removed_home_is_cancelled(buttons):
+@pytest.mark.parametrize('late_reply', [False, True])
+async def test_different_homes_progress_and_removed_home_is_cancelled(buttons, late_reply):
     button, cloud, backend, snapshot = await buttons()
     manager = button.manager
     entered = asyncio.Event()
+    cancelled = asyncio.Event()
 
     async def qualify(home):
         if home['home_id'] == 'blocked':
             entered.set()
-            await asyncio.Event().wait()
+            try:
+                await asyncio.Future()
+            except asyncio.CancelledError:
+                cancelled.set()
+                if not late_reply:
+                    raise
         return snapshot
 
     backend.qualify.side_effect = qualify
@@ -161,8 +168,8 @@ async def test_different_homes_progress_and_removed_home_is_cancelled(buttons):
     blocked = manager._workers[('1000', 'blocked')][2]
     manager._scenes.pop(('blocked', '43'))
     manager.notify()
-    await asyncio.gather(blocked, return_exceptions=True)
-    assert blocked.cancelled()
+    await cancelled.wait()
+    assert blocked.done() and blocked.cancelled() is not late_reply
     assert ('1000', 'blocked') not in manager._snapshots
     await manager.async_close()
     assert not manager._workers and not manager._retired and not manager._snapshots

@@ -15,7 +15,8 @@ from homeassistant.config_entries import ConfigEntryState
 from homeassistant.loader import IntegrationNotFound, async_get_integration
 
 from .scene_gateway import (
-    GatewayRejected, GatewayResultUnknown, GatewayUnavailable, home_group_id,
+    SNAPSHOT_TTL, GatewayResultUnknown, GatewayUnavailable, action_result,
+    gateway_id, home_group_id, home_scope, parse_gateway_reply,
 )
 
 # Reviewed Wuty-zju/ha_xiaomi_home d740f351, not a promise about all v0.6.x.
@@ -42,10 +43,9 @@ def configured_home_account(hass, uid, region):
     return None, 'account_mismatch'
 
 
-def _id(value):
-    if type(value) not in (str, int) or not str(value).strip():
-        raise GatewayUnavailable('invalid Xiaomi Home scene identity')
-    return str(value)
+def _route(client, group):
+    routes = getattr(client, '_scene_routes', None)
+    return routes.get(group) if isinstance(routes, dict) else None
 
 
 def _session(local):
@@ -74,20 +74,21 @@ class HomeSceneSnapshot:
 
     def available(self, scene):
         try:
-            scope = _id(scene.get('owner_uid')), _id(scene.get('home_id'))
-            scene_id = _id(scene.get('scene_id'))
-        except (AttributeError, GatewayUnavailable):
+            scope = home_scope(scene)
+            scene_id = gateway_id(scene.get('scene_id'))
+        except GatewayUnavailable:
+            return False
+        if (scope != self.scope or scene_id not in self.groups
+                or self.backend._closed or not self.backend._compatible
+                or self.backend.hass.loop.time() >= self.expires):
             return False
         current = self.backend._match(*scope)
-        route = getattr(self.client, '_scene_routes', {}).get(self.group)
-        return (scope == self.scope and scene_id in self.groups
-                and not self.backend._closed and self.backend._compatible
-                and current is not None and current[0] is self.entry
+        route = _route(self.client, self.group)
+        return (current is not None and current[0] is self.entry
                 and current[1] is self.client and current[2] is self.local
-                and route is self.route and route.client is self.local
-                and isinstance(route.scene_ids, frozenset) and scene_id in route.scene_ids
-                and _session(self.local) == self.generation
-                and self.backend.hass.loop.time() < self.expires)
+                and route is self.route and getattr(route, 'client', None) is self.local
+                and isinstance(getattr(route, 'scene_ids', None), frozenset) and scene_id in route.scene_ids
+                and _session(self.local) == self.generation)
 
     def watch(self, callback):
         key = f'xiaomi_miot-scene-{secrets.token_hex(12)}'
@@ -116,27 +117,25 @@ class HomeSceneSnapshot:
         # worker before publication. Its public exec method cannot accept it.
         reply = await self.backend._request(
             self.local, self.generation, 'proxy/execMijiaActionGroup',
-            {'id': _id(scene['scene_id'])},
+            {'id': str(scene['scene_id'])},
         )
-        result = reply.get('result')
-        if (not isinstance(result, dict) or 'error' in result
-                or type(result.get('code')) is not int):
-            raise GatewayResultUnknown('borrowed gateway execution response is invalid')
-        if result['code'] not in (0, 1):
-            raise GatewayRejected('borrowed gateway rejected scene execution')
+        action_result(reply.get('result'))
         return True
 
 
 class XiaomiHomeGateway:
     def __init__(self, hass, uid, region):
         self.hass = hass
-        self.uid = _id(uid)
+        self.uid = gateway_id(uid)
         self.region = region
         self._compatible = False
         self._closed = False
 
     def _match(self, owner, home):
-        clients = self.hass.data.get('xiaomi_home', {}).get('miot_clients', {})
+        runtime = self.hass.data.get('xiaomi_home')
+        clients = runtime.get('miot_clients') if isinstance(runtime, dict) else None
+        if not isinstance(clients, dict):
+            return None
         group = home_group_id(owner, home)
         matches = []
         for entry in self.hass.config_entries.async_entries('xiaomi_home'):
@@ -164,6 +163,7 @@ class XiaomiHomeGateway:
     async def qualify(self, home, timeout=15):
         if self._closed:
             raise GatewayUnavailable('borrowed gateway is closed')
+        scope = home_scope(home)
         try:
             async with asyncio.timeout(timeout):
                 integration = await async_get_integration(self.hass, 'xiaomi_home')
@@ -174,19 +174,20 @@ class XiaomiHomeGateway:
         except (IntegrationNotFound, ImportError, OSError, TimeoutError) as exc:
             self._compatible = False
             raise GatewayUnavailable('Xiaomi Home compatibility cannot be verified') from exc
+        if self._closed:
+            raise GatewayUnavailable('borrowed gateway is closed')
         self._compatible = True
-        scope = _id(home.get('owner_uid')), _id(home.get('home_id'))
         match = self._match(*scope)
         if not match:
             raise GatewayUnavailable('no unique matching live Xiaomi Home gateway')
         entry, client, local, group = match
-        route = getattr(client, '_scene_routes', {}).get(group)
+        route = _route(client, group)
         groups = getattr(route, 'scene_ids', None)
         if (getattr(route, 'client', None) is not local or not isinstance(groups, frozenset)
                 or any(type(value) is not str or not value.strip() for value in groups)):
             raise GatewayUnavailable('Xiaomi Home has no confirmed scene qualification')
         return HomeSceneSnapshot(self, entry, client, local, group, route, scope,
-                                 _session(local), groups, self.hass.loop.time() + 600)
+                                 _session(local), groups, self.hass.loop.time() + SNAPSHOT_TTL)
 
     async def _request(self, local, generation, topic, payload, timeout=10):
         future = self.hass.loop.create_future()
@@ -205,11 +206,7 @@ class XiaomiHomeGateway:
             )
             if submitted is not True:
                 raise GatewayResultUnknown('borrowed gateway submission outcome unknown')
-            reply = json.loads(await asyncio.wait_for(future, timeout))
-            if (not isinstance(reply, dict) or 'error' in reply
-                    or ('code' in reply and (type(reply['code']) is not int or reply['code'] != 0))):
-                raise GatewayResultUnknown('borrowed gateway response is invalid')
-            return reply
+            return parse_gateway_reply(await asyncio.wait_for(future, timeout))
         except (OSError, TimeoutError, ValueError, TypeError, RuntimeError) as exc:
             raise GatewayResultUnknown('borrowed gateway result unknown') from exc
         finally:

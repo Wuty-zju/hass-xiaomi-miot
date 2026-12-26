@@ -7,8 +7,10 @@ list, and a post-dispatch unknown result cannot select a second transport.
 import asyncio
 import logging
 
-from .const import CONF_CONN_MODE, CONF_SCENE_GATEWAY_MODE
-from .scene_gateway import GatewayRejected, GatewayResultUnknown, GatewayUnavailable, scene_gateway_enabled
+from .const import CONF_CONN_MODE
+from .scene_gateway import (
+    SNAPSHOT_TTL, GatewayRejected, GatewayResultUnknown, GatewayUnavailable, scene_gateway_enabled,
+)
 from .manual_scenes import ManualScenes, scene_error, scene_key
 
 _LOGGER = logging.getLogger(__name__)
@@ -49,20 +51,20 @@ class GatewayScenes(ManualScenes):
         if self._closed:
             return
         backend = getattr(self.entry, 'local_gateway', None)
-        homes = {}
+        homes = set()
         if self.gateway_enabled and callable(getattr(backend, 'qualify', None)):
-            homes = {(s['owner_uid'], s['home_id']): s for s in self._scenes.values()}
+            homes = {(s['owner_uid'], s['home_id']) for s in self._scenes.values()}
         for scope, (owner, wake, task) in list(self._workers.items()):
             if scope not in homes or owner is not backend:
                 self._workers.pop(scope)
                 self._snapshots.pop(scope, None)
                 task.cancel()
                 self._retired.add(task)
-        for scope, home in homes.items():
+        for scope in homes:
             if scope not in self._workers:
                 wake = asyncio.Event()
                 task = self.hass.async_create_background_task(
-                    self._qualify_home(scope, dict(home), backend, wake),
+                    self._qualify_home(scope, backend, wake),
                     'xiaomi_miot gateway scene qualification', eager_start=False,
                 )
                 self._workers[scope] = backend, wake, task
@@ -73,23 +75,32 @@ class GatewayScenes(ManualScenes):
         if not task.cancelled() and task.exception():
             _LOGGER.error('Gateway scene qualification task failed', exc_info=task.exception())
 
-    def _changed(self, scope, wake):
+    def _current(self, scope, wake):
         worker = self._workers.get(scope)
-        if not self._closed and worker and worker[1] is wake:
+        return worker is not None and worker[1] is wake and self.gateway_enabled
+
+    def _changed(self, scope, wake):
+        if self._current(scope, wake):
             # Current-session checks revoke eligibility synchronously; notify
             # the entity and wake one background reader, not an execution.
             super().notify()
             wake.set()
 
-    async def _qualify_home(self, scope, home, backend, wake):
+    async def _qualify_home(self, scope, backend, wake):
+        home = {'owner_uid': scope[0], 'home_id': scope[1]}
         failures = 0
         unsubscribe = None
         try:
-            while self.gateway_enabled:
+            while self._current(scope, wake):
                 wake.clear()
                 try:
                     snapshot = await backend.qualify(home)
                 except (GatewayUnavailable, OSError, TimeoutError):
+                    snapshot = None
+                # Removal or replacement may race a late reply or failure.
+                if not self._current(scope, wake):
+                    return
+                if snapshot is None:
                     self._snapshots.pop(scope, None)
                     failures += 1
                     delay = RETRY_DELAYS[min(failures - 1, len(RETRY_DELAYS) - 1)]
@@ -98,8 +109,6 @@ class GatewayScenes(ManualScenes):
                     else:
                         _LOGGER.debug('Gateway scene qualification temporarily unavailable')
                 else:
-                    if not self.gateway_enabled:
-                        return
                     self._snapshots[scope] = backend, snapshot
                     if unsubscribe:
                         unsubscribe()
@@ -107,7 +116,7 @@ class GatewayScenes(ManualScenes):
                     if failures >= 3:
                         _LOGGER.info('Gateway scene qualification recovered')
                     failures = 0
-                    delay = 540  # Refresh before the backend's 600-second expiry.
+                    delay = SNAPSHOT_TTL - 60
                 super().notify()
                 try:
                     await asyncio.wait_for(wake.wait(), delay)

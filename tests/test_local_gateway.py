@@ -12,13 +12,13 @@ import pytest
 import paho.mqtt.client as mqtt
 
 from custom_components.xiaomi_miot.core.local_gateway import (
-    GatewayResultUnknown,
-    GatewayRejected,
-    GatewayUnavailable,
     LocalGatewayClient,
     decode_message,
     encode_message,
     gateway_ssl_context,
+)
+from custom_components.xiaomi_miot.core.scene_gateway import (
+    GatewayRejected, GatewayResultUnknown, GatewayUnavailable,
 )
 
 

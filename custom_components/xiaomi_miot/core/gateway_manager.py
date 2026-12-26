@@ -22,25 +22,14 @@ from .gateway_auth import (
     issue_gateway_certificate,
     validate_gateway_certificate,
 )
-from .gateway_discovery import GatewayDiscovery, home_group_id
-from .local_gateway import (
-    GatewayResultUnknown,
-    GatewayRejected,
-    GatewayUnavailable,
-    LocalGatewayClient,
-    gateway_ssl_context,
+from .gateway_discovery import GatewayDiscovery
+from .local_gateway import LocalGatewayClient, gateway_ssl_context
+from .scene_gateway import (
+    SNAPSHOT_TTL, GatewayResultUnknown, GatewayUnavailable, action_result,
+    gateway_id, home_group_id, home_scope,
 )
 
 _LOGGER = logging.getLogger(__name__)
-
-
-def _home_scope(scene):
-    if not isinstance(scene, dict):
-        raise GatewayUnavailable('invalid gateway home scope')
-    values = tuple(scene.get(key) for key in ('owner_uid', 'home_id'))
-    if any(type(value) not in (str, int) or not str(value).strip() for value in values):
-        raise GatewayUnavailable('invalid gateway home scope')
-    return tuple(str(value) for value in values)
 
 
 @dataclass(frozen=True)
@@ -69,11 +58,11 @@ class GatewaySceneSnapshot:
     def available(self, scene):
         manager = self.manager
         try:
-            scope = _home_scope(scene)
+            scope = home_scope(scene)
+            scene_id = gateway_id(scene.get('scene_id'))
         except GatewayUnavailable:
             return False
-        return (scope == self.scope and type(scene.get('scene_id')) in (str, int)
-                and str(scene['scene_id']) in self.groups
+        return (scope == self.scope and scene_id in self.groups
                 and not manager._closed and manager._discovery is not None
                 and manager.account == self.account
                 and manager.hass.loop.time() < self.expires
@@ -85,11 +74,7 @@ class GatewaySceneSnapshot:
         if not self.available(scene):
             raise GatewayUnavailable('gateway qualification is no longer current')
         result = await self.client.run_action_group(str(scene['scene_id']), session=self.session)
-        if (not isinstance(result, dict) or 'error' in result
-                or type(result.get('code')) is not int):
-            raise GatewayResultUnknown('gateway execution response is invalid')
-        if result['code'] not in (0, 1):
-            raise GatewayRejected('gateway rejected scene execution')
+        action_result(result)
         return True
 
 
@@ -261,7 +246,7 @@ class GatewayManager:
         """Read-only background qualification, bounded across all setup stages."""
         if self._closed or not self._discovery:
             raise GatewayUnavailable('gateway OAuth is not configured')
-        scope = _home_scope(home)
+        scope = home_scope(home)
         account = self.account
         group_id = home_group_id(*scope)
         deadline = self.hass.loop.time() + timeout
@@ -283,4 +268,4 @@ class GatewayManager:
                 TimeoutError, OSError, ValueError, KeyError) as exc:
             raise GatewayUnavailable('gateway scene qualification unavailable') from exc
         return GatewaySceneSnapshot(self, client, address, account, scope, session,
-                                    frozenset(groups), self.hass.loop.time() + 600)
+                                    frozenset(groups), self.hass.loop.time() + SNAPSHOT_TTL)

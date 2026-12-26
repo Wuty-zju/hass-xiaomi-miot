@@ -12,13 +12,9 @@ import struct
 from threading import RLock
 
 import paho.mqtt.client as mqtt
-from .scene_gateway import GatewayUnavailable, GatewayResultUnknown, GatewayRejected
-
-
-def _scene_id(value):
-    if type(value) not in (str, int) or not str(value).strip():
-        raise GatewayResultUnknown('gateway scene identifier is invalid')
-    return str(value)
+from .scene_gateway import (
+    GatewayResultUnknown, GatewayUnavailable, action_result, gateway_id, parse_gateway_reply,
+)
 
 
 def encode_message(message_id: int, payload: str, reply_topic: str) -> bytes:
@@ -239,13 +235,10 @@ class LocalGatewayClient:
                 # A subsequent cloud execution could duplicate the command.
                 raise GatewayResultUnknown('gateway publish outcome unknown')
             try:
-                reply = json.loads(await asyncio.wait_for(future, max(0, deadline - self._loop.time())))
-            except (TimeoutError, UnicodeDecodeError, ValueError) as exc:
+                payload = await asyncio.wait_for(future, max(0, deadline - self._loop.time()))
+            except TimeoutError as exc:
                 raise GatewayResultUnknown('gateway reply unavailable') from exc
-            if (not isinstance(reply, dict) or 'error' in reply
-                    or ('code' in reply and (type(reply['code']) is not int or reply['code'] != 0))):
-                raise GatewayResultUnknown('gateway reply envelope is invalid')
-            return reply
+            return parse_gateway_reply(payload)
         finally:
             self._pending.pop(message_id, None)
             if not future.done():
@@ -258,19 +251,16 @@ class LocalGatewayClient:
         groups = reply.get('result') if isinstance(reply, dict) else None
         if not isinstance(groups, list):
             raise GatewayResultUnknown('gateway action groups unavailable')
-        return list(dict.fromkeys(_scene_id(group) for group in groups))
+        try:
+            return list(dict.fromkeys(gateway_id(group) for group in groups))
+        except GatewayUnavailable as exc:
+            raise GatewayResultUnknown('invalid gateway action groups') from exc
 
     async def run_action_group(self, scene_id: str, timeout=10, *, session=None) -> dict:
         reply = await self.request('proxy/execMijiaActionGroup', {
-            'id': _scene_id(scene_id),
+            'id': gateway_id(scene_id),
         }, timeout, session=session)
-        result = reply.get('result') if isinstance(reply, dict) else None
-        if (not isinstance(result, dict) or 'error' in result
-                or type(result.get('code')) is not int):
-            raise GatewayResultUnknown('gateway execution result unavailable')
-        if result['code'] not in (0, 1):
-            raise GatewayRejected('gateway rejected scene execution')
-        return result
+        return action_result(reply.get('result'))
 
     async def close(self):
         """Stop the MQTT worker and fail any pending requests."""
