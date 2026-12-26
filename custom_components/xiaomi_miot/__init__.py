@@ -231,6 +231,10 @@ async def async_setup(hass, hass_config: dict):
 
 
 async def _setup_attempt_cleanup(hass, entry_id, hass_entry):
+    # A failed platform setup can skip the regular HassEntry.async_unload.
+    if gateway := getattr(hass_entry, 'local_gateway', None):
+        await gateway.close()
+        hass_entry.local_gateway = None
     runtime = hass.data.get(DOMAIN, {}).get(entry_id)
     alias = None
     if isinstance(runtime, dict):
@@ -400,8 +404,11 @@ async def async_setup_xiaomi_cloud(hass: hass_core.HomeAssistant, config_entry: 
         manager = GatewayManager(hass, entry_id, cloud)
         try:
             await manager.start()
+        except asyncio.CancelledError:
+            await manager.close()
+            raise
         except Exception as exc:
-            _LOGGER.warning('Local gateway setup unavailable: %s', exc)
+            _LOGGER.warning('Local gateway setup unavailable: %s', type(exc).__name__)
             await manager.close()
         else:
             hass_entry.local_gateway = manager
@@ -465,7 +472,9 @@ async def async_unload_entry(hass: hass_core.HomeAssistant, config_entry: config
 
 
 async def async_remove_entry(hass: hass_core.HomeAssistant, config_entry: config_entries.ConfigEntry):
+    from .core.gateway_manager import gateway_store
     from .core.manual_scenes import async_remove_scene_cache
+    await gateway_store(hass, config_entry.entry_id).async_remove()
     await async_remove_scene_cache(hass, config_entry.entry_id)
 
 

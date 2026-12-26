@@ -66,6 +66,23 @@ def _make_entry_obj(fake_cloud, **overrides):
     return obj
 
 
+async def test_cancelled_gateway_start_closes_partial_setup(hass):
+    init_integration_data(hass)
+    cloud = MiotCloud.__new__(MiotCloud)
+    cloud.async_check_auth = AsyncMock(return_value=True)
+    settings = {**_BASE_CFG, "conn_mode": "auto", "scene_gateway_mode": "independent"}
+    entry = _make_entry_obj(cloud, get_config=lambda key=None, default=None: (
+        settings if key is None else settings.get(key, default)
+    ))
+    with patch.object(HassEntry, "init", return_value=entry), patch(
+        "custom_components.xiaomi_miot.core.gateway_manager.GatewayManager", autospec=True,
+    ) as gateway:
+        gateway.return_value.start.side_effect = asyncio.CancelledError
+        with pytest.raises(asyncio.CancelledError):
+            await async_setup_entry(hass, _entry(hass))
+        gateway.return_value.close.assert_awaited_once()
+
+
 async def test_setup_xiaomi_auth_failed_raises_config_entry_auth(hass):
     init_integration_data(hass)
     fake_cloud = MiotCloud.__new__(MiotCloud)
@@ -165,12 +182,16 @@ async def test_cleanup_only_runs_when_alias_matches(hass):
     hass_entry = SimpleNamespace(
         id="eid",
         clouds={CloudSid.XIAOMIIO: fake_cloud_b},
+        local_gateway=AsyncMock(),
     )
+    gateway = hass_entry.local_gateway
     hass.data[DOMAIN]["eid"] = {CONF_XIAOMI_CLOUD: fake_cloud_a}
     HassEntry.ALL["eid"] = hass_entry
 
     from custom_components.xiaomi_miot import _setup_attempt_cleanup
     await _setup_attempt_cleanup(hass, "eid", hass_entry)
+    gateway.close.assert_awaited_once()
+    assert hass_entry.local_gateway is None
     # The aliased config stays since alias !== clouds[XIAOMIIO]
     assert CONF_XIAOMI_CLOUD in hass.data[DOMAIN]["eid"]
     # clouds was cleared anyway

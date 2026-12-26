@@ -7,9 +7,10 @@ import pytest
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 from homeassistant.helpers.selector import SelectSelector
 
-from custom_components.xiaomi_miot import config_flow
+from custom_components.xiaomi_miot import async_remove_entry, config_flow
 from custom_components.xiaomi_miot.core.const import CONF_SCENE_GATEWAY_MODE
 from custom_components.xiaomi_miot.core.gateway_auth import GatewayAuthorizationError
+from custom_components.xiaomi_miot.core.gateway_manager import GatewayManager, gateway_store
 
 
 def _flow():
@@ -33,10 +34,22 @@ def _flow():
 
 async def test_gateway_is_off_by_default_and_off_needs_no_other_integration():
     flow = _flow()
+    flow._gateway_account_context = lambda: (None, 'cn')
     saved = await config_flow.OptionsFlowHandler._async_set_gateway_mode(
         flow, 'off',
     )
     assert saved['data'][CONF_SCENE_GATEWAY_MODE] == 'off'
+
+
+async def test_saved_grant_belongs_to_one_entry_until_removal(hass, hass_storage):
+    entry = MockConfigEntry(domain='xiaomi_miot')
+    for key in (entry.entry_id, 'other'):
+        await gateway_store(hass, key).async_save({'uid': key})
+    await GatewayManager(hass, entry.entry_id, None).close()
+    assert await gateway_store(hass, entry.entry_id).async_load() == {'uid': entry.entry_id}
+    await async_remove_entry(hass, entry)
+    assert await gateway_store(hass, entry.entry_id).async_load() is None
+    assert await gateway_store(hass, 'other').async_load() == {'uid': 'other'}
 
 
 async def test_reuse_requires_official_integration_and_independent_prompts_auth(monkeypatch):

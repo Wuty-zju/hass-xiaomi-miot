@@ -1245,7 +1245,7 @@ class OptionsFlowHandler(config_entries.OptionsFlow, BaseFlowHandler):
     async def _async_set_gateway_mode(self, mode):
         """Apply the scene transport selected in the existing cloud form."""
         account_uid, region = self._gateway_account_context()
-        if not account_uid:
+        if mode != 'off' and not account_uid:
             return self.async_abort(reason='gateway_account_missing')
         if mode == 'reuse':
             _, reason = configured_home_account(
@@ -1407,19 +1407,19 @@ class OptionsFlowHandler(config_entries.OptionsFlow, BaseFlowHandler):
     async def async_step_cloud(self, user_input=None, errors=None):
         errors = errors or {}
         prev_input = self.saved_config
+        flags = ('renew_devices', 'trans_options', 'disable_message',
+                 'disable_scene_history', 'disable_manual_scenes')
+        previous_mode = prev_input.get(CONF_SCENE_GATEWAY_MODE, 'off')
         if isinstance(user_input, dict):
             user_input = dict(user_input)
-            mode = user_input.pop(CONF_SCENE_GATEWAY_MODE, prev_input.get(
-                CONF_SCENE_GATEWAY_MODE, 'off',
-            ))
-            defaults = {CONF_CONN_MODE: DEFAULT_CONN_MODE,
-                        'renew_devices': False, 'trans_options': False,
-                        'disable_message': False, 'disable_scene_history': False}
-            if (not user_input.get('renew_devices') and
-                    all(prev_input.get(key, defaults.get(key)) == value
-                        for key, value in user_input.items())):
-                if mode != prev_input.get(CONF_SCENE_GATEWAY_MODE, 'off') or mode == 'independent':
-                    return await self._async_set_gateway_mode(mode)
+            mode = user_input.pop(CONF_SCENE_GATEWAY_MODE, previous_mode)
+            defaults = {CONF_CONN_MODE: DEFAULT_CONN_MODE, CONF_SERVER_COUNTRY: 'cn',
+                        **dict.fromkeys(flags, False)}
+            if ((mode != previous_mode or mode == 'independent')
+                    and not user_input.get('renew_devices')
+                    and all(prev_input.get(key, defaults.get(key)) == value
+                            for key, value in user_input.items())):
+                return await self._async_set_gateway_mode(mode)
             user_input = {
                 **prev_input,
                 **user_input,
@@ -1452,16 +1452,10 @@ class OptionsFlowHandler(config_entries.OptionsFlow, BaseFlowHandler):
                 vol.In(CLOUD_SERVERS),
             vol.Required(CONF_CONN_MODE, default=user_input.get(CONF_CONN_MODE, DEFAULT_CONN_MODE)):
                 vol.In(CONN_MODES),
-            vol.Required(CONF_SCENE_GATEWAY_MODE, default=prev_input.get(
-                CONF_SCENE_GATEWAY_MODE, 'off',
-            )): SelectSelector(SelectSelectorConfig(
+            vol.Required(CONF_SCENE_GATEWAY_MODE, default=previous_mode): SelectSelector(SelectSelectorConfig(
                 options=['off', 'reuse', 'independent'], translation_key='scene_gateway_mode',
             )),
-            vol.Optional('renew_devices', default=user_input.get('renew_devices', False)): bool,
-            vol.Optional('trans_options', default=user_input.get('trans_options', False)): bool,
-            vol.Optional('disable_message', default=user_input.get('disable_message', False)): bool,
-            vol.Optional('disable_scene_history', default=user_input.get('disable_scene_history', False)): bool,
-            vol.Optional('disable_manual_scenes', default=user_input.get('disable_manual_scenes', False)): bool,
+            **{vol.Optional(key, default=user_input.get(key, False)): bool for key in flags},
         })
         return self.async_show_form(
             step_id='cloud',

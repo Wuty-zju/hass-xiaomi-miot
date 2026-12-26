@@ -60,17 +60,20 @@ async def test_options_open_original_cloud_form_and_mode_change_skips_login():
         OptionsFlowHandler, "check_xiaomi_account", AsyncMock(),
     ) as check_account:
         form = await flow.async_step_init()
-        result = await flow.async_step_cloud({
-            "username": "u", "password": "p", "server_country": "cn",
-            "renew_devices": False, "trans_options": False,
-            "disable_message": False, "disable_scene_history": False,
-            "scene_gateway_mode": "independent",
-        })
+        # HA submits all defaults, including fields absent in older entries.
+        values = form["data_schema"]({"scene_gateway_mode": "independent"})
+        result = await flow.async_step_cloud(values)
 
     assert form["step_id"] == "cloud"
     assert result["type"] == "create_entry"
     set_mode.assert_awaited_once_with("independent")
     check_account.assert_not_awaited()
+
+    flow.check_xiaomi_account = AsyncMock()
+    flow.async_step_cloud_filter = AsyncMock()
+    await flow.async_step_cloud({**values, "renew_devices": True})
+    flow.check_xiaomi_account.assert_awaited_once()
+    flow.async_step_cloud_filter.assert_awaited_once()
 
 
 def test_options_step_micoapi_is_removed():

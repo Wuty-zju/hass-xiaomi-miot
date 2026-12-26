@@ -22,7 +22,9 @@ set the manual-scene gateway source to one of:
   device ID, client certificate, mDNS discovery, and MQTT connection. Existing
   credentials can be kept or renewed. The grant and private key are stored in
   Home Assistant's private `.storage`; a temporary key file is removed on
-  unload. Protect Home Assistant backups accordingly.
+  unload. Removing the Miot config entry deletes its local grant and scene
+  cache; disabling gateway mode or reloading the entry does not. Protect
+  Home Assistant backups accordingly.
 
 Independent authorization uses Xiaomi's registered
 `http://homeassistant.local:8123` redirect. If a remote browser or reverse
