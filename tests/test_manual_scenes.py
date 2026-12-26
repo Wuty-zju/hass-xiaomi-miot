@@ -302,8 +302,12 @@ async def test_passive_status_recovery_uses_valid_existing_traffic(hass):
     cloud.service_token = 'synthetic'
     manager = SimpleNamespace(cloud_status=Mock())
     cloud.hass_entry = SimpleNamespace(manual_scenes=manager)
-    cloud.async_request_rc4_api = AsyncMock(side_effect=[TimeoutError(), '{"code":0,"result":[]}'])
+    cloud.async_request_rc4_api = AsyncMock(side_effect=[
+        TimeoutError(), '{"code":0,"error":"failed"}', '{"code":0,"result":[]}',
+    ])
     assert await cloud.async_request_api('synthetic/read', {}, debug=False) is None
+    await cloud.async_request_api('synthetic/read', {}, debug=False)
+    manager.cloud_status.assert_called_once_with(False)
     await cloud.async_request_api('synthetic/read', {}, debug=False)
     assert [call.args for call in manager.cloud_status.call_args_list] == [(False,), (True,)]
 

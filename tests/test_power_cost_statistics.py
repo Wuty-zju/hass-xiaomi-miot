@@ -1,11 +1,13 @@
 """Native-unit restoration and the device's raw cloud baseline."""
 
+import asyncio
 from datetime import datetime, timedelta
 from types import SimpleNamespace, MethodType
 from unittest.mock import AsyncMock, Mock, patch
 from zoneinfo import ZoneInfo
 
 import pytest
+from aiohttp import ServerDisconnectedError
 from homeassistant.core import State
 from homeassistant.helpers.restore_state import RestoredExtraData
 
@@ -79,9 +81,14 @@ async def test_restore_display_wh_as_native_kwh_and_raw_baseline(hass, key, rati
     assert sensor.attr not in sensor.get_state()
 
 
-async def test_restore_previous_day_does_not_block_new_day(hass):
+@pytest.mark.parametrize('live', [None, 15])
+async def test_restore_previous_day_does_not_block_new_day(hass, live):
     sensor = make_sensor(hass, 'power_cost_today', 0.01)
     now = datetime.now(local_zone(hass))
+    if live is not None:
+        attrs = sensor.device._filter_power_cost_statistics({'power_cost_today': live}, now)
+        sensor.device.props.update(attrs)
+        sensor._attr_native_value = live * 0.01
     sensor.async_get_last_extra_data = AsyncMock(return_value=None)
     sensor.async_get_last_state = AsyncMock(return_value=State(
         'sensor.test_energy', '17.5', {'unit_of_measurement': 'kWh'},
@@ -89,8 +96,23 @@ async def test_restore_previous_day_does_not_block_new_day(hass):
     ))
     with patch.object(XEntity, 'async_added_to_hass', new=AsyncMock()):
         await sensor.async_added_to_hass()
-    assert sensor.native_value is None
+    assert sensor.native_value == (None if live is None else 0.15)
     assert sensor.device._filter_power_cost_statistics({'power_cost_today': 15}, now) == {'power_cost_today': 15}
+
+
+async def test_rounded_restore_cannot_inflate_a_live_raw_baseline(hass):
+    key, raw = 'power_cost_today', 1522893
+    sensor = make_sensor(hass, key, 0.000001)
+    now = datetime.now(local_zone(hass))
+    sensor.device.props.update(sensor.device._filter_power_cost_statistics({key: raw}, now))
+    sensor.async_get_last_extra_data = AsyncMock(return_value=None)
+    sensor.async_get_last_state = AsyncMock(return_value=State(
+        'sensor.test_energy', '1.523', {'unit_of_measurement': 'kWh'}, last_changed=now,
+    ))
+    with patch.object(XEntity, 'async_added_to_hass', new=AsyncMock()):
+        await sensor.async_added_to_hass()
+    assert sensor.get_state()['raw_value'] == raw
+    assert sensor.device._filter_power_cost_statistics({key: raw + 1}, now) == {key: raw + 1}
 
 
 @pytest.mark.parametrize('key,raw,ratio', [
@@ -558,12 +580,41 @@ def test_bad_record_does_not_invalidate_other_daily_value(hass, value):
     assert result == {'power_cost_today': 1.2, 'power_cost_month': None}
 
 
-async def test_failed_first_command_keeps_second_command_suffix(hass):
-    device = cloud_device(hass, [TimeoutError(), {'code': 0, 'result': [daily_record('[2]')]}])
+@pytest.mark.parametrize('failure', [
+    TimeoutError(), OSError(), ServerDisconnectedError(), {'code': False}, {'code': 0.0},
+    {'code': 0, 'error': 'invalid'},
+])
+async def test_failed_first_command_keeps_second_command_suffix(hass, failure):
+    if isinstance(failure, dict):
+        failure = {**failure, 'result': [daily_record('[9]')]}
+    device = cloud_device(hass, [failure, {'code': 0, 'result': [daily_record('[2]')]}])
     attrs = await device.update_cloud_statistics([energy_command('3.1'), energy_command('11.1')])
     assert attrs == {'power_cost_today_2': 2, 'power_cost_month_2': 2}
     assert device.props == attrs
     assert device.cloud.async_request_api.await_count == 2
+
+
+async def test_statistics_discard_late_results_after_unload(hass):
+    device = cloud_device(hass, [])
+    device.spec = MiotSpec(hass, {'services': []})
+
+    async def during_unload(*args):
+        await device.async_unload()
+        return {'result': [daily_record('[2]')]}
+
+    device.cloud.async_request_api.side_effect = during_unload
+    await device.update_cloud_statistics([energy_command('3.1'), energy_command('11.1')])
+    device.cloud.async_request_api.assert_awaited_once()
+    assert not device.props
+    device.dispatch.assert_not_called()
+
+
+async def test_cancelled_statistics_do_not_publish_a_partial_batch(hass):
+    device = cloud_device(hass, [{'result': [daily_record('[1]')]}, asyncio.CancelledError()])
+    with pytest.raises(asyncio.CancelledError):
+        await device.update_cloud_statistics([energy_command('3.1'), energy_command('11.1')])
+    assert not device.props
+    device.dispatch.assert_not_called()
 
 
 def test_missing_today_is_not_zero_and_future_day_is_excluded(hass):

@@ -91,6 +91,15 @@ async def test_duplicates_older_and_same_time_conflict(co2_device):
     assert device.props['environment.co2_density'] == 1218
 
 
+async def test_error_envelope_cannot_refresh_an_observation(co2_device):
+    timestamp = int(dt.now().timestamp())
+    co2_device.cloud.async_get_user_device_data.return_value = {
+        'code': 0, 'error': 'unavailable', 'result': [record(timestamp=timestamp)],
+    }
+    await co2_device.update_miio_cloud_records()
+    assert 'environment.co2_density' not in co2_device.props
+
+
 @pytest.mark.parametrize('response', [None, {}, {'code': 1, 'result': [record()]}, {'code': False, 'result': [record()]},
                                      {'code': 0, 'result': {}}, {'code': 0, 'result': []}])
 async def test_failure_keeps_value_until_stale(co2_device, freezer, response):

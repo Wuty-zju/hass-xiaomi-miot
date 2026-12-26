@@ -36,7 +36,7 @@ from .coordinator import DataCoordinator
 from .miot_spec import MiotSpec, MiotProperty, MiotResults, MiotResult
 from .miio2miot import Miio2MiotHelper
 from .mini_miio import AsyncMiIO
-from .xiaomi_cloud import MiotCloud, MiCloudException
+from .xiaomi_cloud import MiotCloud, MiCloudException, cloud_response_ok
 from .utils import (
     CustomConfigHelper,
     get_customize_via_model,
@@ -1520,6 +1520,7 @@ class Device(CustomConfigHelper):
             commands = self.cloud_statistics_commands
 
         now = int(dt.now().timestamp())
+        spec = self.spec
         responses = []
         for c in commands:
             if not c.get('key'):
@@ -1534,9 +1535,11 @@ class Device(CustomConfigHelper):
             }
             try:
                 rdt = await self.cloud.async_request_api('v2/user/statistics', pms)
-            except (MiCloudException, TimeoutError):
+            except (MiCloudException, aiohttp.ClientError, OSError):
                 self.log.debug('Cloud statistics request unavailable: %s', c['key'])
                 rdt = None
+            if self.spec is not spec:
+                return {}  # This batch belongs to an unloaded device.
             responses.append((c, rdt))
 
         # Use one local date for all keys even if the requests straddle midnight.
@@ -1546,8 +1549,7 @@ class Device(CustomConfigHelper):
             power_cost = c.get('template') == 'micloud_statistics_power_cost'
             missing = {'power_cost_today': None, 'power_cost_month': None}
             if power_cost and (
-                not isinstance(rdt, dict)
-                or rdt.get('code', 0) != 0
+                not cloud_response_ok(rdt, allow_missing_code=True)
                 or not isinstance(rdt.get('result'), list)
             ):
                 log = self.log.debug if rdt is None or rdt == {} else self.log.warning
@@ -1728,8 +1730,7 @@ class Device(CustomConfigHelper):
             return
         now = dt.now().timestamp()
         observation = None
-        if (isinstance(response, dict) and type(response.get('code')) is int
-                and response['code'] == 0):
+        if cloud_response_ok(response):
             observation = latest_cloud_property(response.get('result'), now, prop.value_range)
             if not observation:
                 self.log.debug('No unambiguous valid cloud property record: %s', attr)

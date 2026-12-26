@@ -224,53 +224,12 @@ class SensorEntity(XEntity, BaseEntity, RestoreEntity):
             return
         if not POWER_COST_PATTERN.search(self.attr):
             return
-        now = datetime.now(local_zone(self.hass))
-        current_period = power_cost_period(self.attr, now)
-        self._power_cost_period = current_period
         restored = await self.async_get_last_state()
+        extra = await self.async_get_last_extra_data() if restored else None
+        now = datetime.now(local_zone(self.hass))
+        self._power_cost_period = power_cost_period(self.attr, now)
         if restored:
-            extra = await self.async_get_last_extra_data()
-            extra = extra.as_dict() if extra else {}
-            restored_value = self._restored_power_cost_value(restored, extra)
-            restored_at = restored.last_changed.astimezone(
-                local_zone(self.hass)
-            )
-            restored_period = extra.get('power_cost_period') or power_cost_period(
-                self.attr,
-                restored_at,
-            )
-            if restored_value is None or restored_period != current_period:
-                self._attr_native_value = None
-            else:
-                self._attr_native_value = restored_value
-                # Device.props stores cloud units; restore its matching baseline
-                # before the first cloud poll so it cannot accept a false reset.
-                key = self.conv.attr
-                ratio = self.custom_value_ratio or 1
-                raw_value = normalize_power_cost_value(extra.get('raw_value'))
-                legacy_precision = (
-                    extra.get('value_ratio') != ratio
-                    or extra.get('native_unit_of_measurement') != self.native_unit_of_measurement
-                    or raw_value is None
-                    or round(raw_value * ratio, 3) != round(restored_value, 3)
-                )
-                seed_legacy = (
-                    legacy_precision
-                    and self.device.data.get('_power_cost_periods', {}).get(key) != current_period
-                )
-                if legacy_precision:
-                    raw_value = restored_value / ratio
-                attrs = self.device._filter_power_cost_statistics(
-                    {key: raw_value}, now,
-                )
-                self.device.props.update(attrs)
-                self._attr_native_value = round(float(self.device.props[key]) * ratio, 3)
-                # Reuse the normal device offline/recovery lifecycle for this value.
-                self._attr_available = self.device.available
-                self._device_marked_unavailable = not self.device.available
-                # Filtering the seed is not a new cloud observation.
-                if seed_legacy and key in attrs:
-                    self.device.data.setdefault('_power_cost_restore_scales', {})[key] = ratio
+            self._restore_power_cost(restored, extra.as_dict() if extra else {}, now)
         self.async_on_remove(
             async_track_time_change(
                 self.hass,
@@ -311,6 +270,41 @@ class SensorEntity(XEntity, BaseEntity, RestoreEntity):
             self._attr_available = self.device.available
             self._device_marked_unavailable = not self.device.available
             self.set_state(self.device.decode_attrs({self.conv.attr: observation['value']}))
+
+    def _restore_power_cost(self, state, extra, now):
+        """Reconcile a saved reading with any sample received during startup."""
+        key = self.conv.attr
+        ratio = self.custom_value_ratio or 1
+        period = self._power_cost_period
+        restored_period = extra.get('power_cost_period') or power_cost_period(
+            self.attr, state.last_changed.astimezone(now.tzinfo),
+        )
+        live = None
+        if self.device.data.get('_power_cost_periods', {}).get(key) == period:
+            live = normalize_power_cost_value(self.device.props.get(key))
+
+        value = self._restored_power_cost_value(state, extra)
+        if value is not None and restored_period == period:
+            raw = normalize_power_cost_value(extra.get('raw_value'))
+            legacy = (
+                raw is None or extra.get('value_ratio') != ratio
+                or extra.get('native_unit_of_measurement') != self.native_unit_of_measurement
+                or round(raw * ratio, 3) != round(value, 3)
+            )
+            # Prefer the exact live sample when a legacy value only ties after rounding.
+            if not legacy or live is None or round(live * ratio, 3) < round(value, 3):
+                candidate = value / ratio if legacy else raw
+                attrs = self.device._filter_power_cost_statistics({key: candidate}, now)
+                if key in attrs:
+                    self.device.props.update(attrs)
+                    live = float(attrs[key])
+                    if legacy:
+                        self.device.data.setdefault('_power_cost_restore_scales', {})[key] = ratio
+
+        self._attr_native_value = round(live * ratio, 3) if live is not None else None
+        if live is not None:
+            self._attr_available = self.device.available
+            self._device_marked_unavailable = not self.device.available
 
     def _restored_power_cost_value(self, state, extra):
         """Read native or legacy restore data without applying the cloud ratio."""

@@ -65,6 +65,14 @@ UA = "Android-7.1.1-1.0.0-ONEPLUS A3010-136-%s APP/xiaomi.smarthome APPV/62830"
 MANUAL_SCENE_API = 'appgateway/miot/appsceneservice/AppSceneService'
 
 
+def cloud_response_ok(response, *, allow_missing_code=False):
+    """Check the cloud envelope, not MIoT property or action result codes."""
+    if not isinstance(response, dict) or 'error' in response:
+        return False
+    code = response.get('code', 0 if allow_missing_code else None)
+    return type(code) is int and code == 0
+
+
 def manual_scene_id(value):
     """Keep the original API identifier; bool and container values are not IDs."""
     if type(value) not in (str, int) or not str(value).strip():
@@ -422,7 +430,7 @@ class MiotCloud(micloud.MiCloud):
             else:
                 fun = _LOGGER.info if rdt else _LOGGER.warning
                 fun('Request xiaomi api: %s %s failed, response: %s', api, data, rsp, exc_info=err)
-        if isinstance(rdt, dict) and type(rdt.get('code')) is int and rdt['code'] == 0:
+        if cloud_response_ok(rdt):
             self._manual_scene_cloud_status(api, True)
         return rdt
 
@@ -503,8 +511,7 @@ class MiotCloud(micloud.MiCloud):
             'app_ver': 7,
             'plat_form': 0,
         }, debug=False, timeout=60, raise_timeout=raise_timeout) or {}
-        if strict and (not isinstance(rdt, dict) or type(rdt.get('code')) is not int
-                       or rdt['code'] != 0 or 'error' in rdt
+        if strict and (not cloud_response_ok(rdt)
                        or not isinstance(rdt.get('result'), dict)
                        or not isinstance(rdt['result'].get('homelist'), list)):
             raise MiCloudException('Xiaomi scene homes response is invalid')
@@ -641,8 +648,7 @@ class MiotCloud(micloud.MiCloud):
         if type(code) is int and code in (2, 3) and rdt.get('result') is None:
             if await self.async_check_auth(notify=True):
                 rdt = await self.async_request_api(api, data, debug=False, timeout=20) or {}
-        if (not isinstance(rdt, dict) or type(rdt.get('code')) is not int
-                or rdt['code'] != 0 or 'error' in rdt or 'result' not in rdt):
+        if not cloud_response_ok(rdt) or 'result' not in rdt:
             raise MiCloudException('Xiaomi manual scene request failed')
         return rdt['result']
 
