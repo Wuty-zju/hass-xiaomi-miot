@@ -584,8 +584,6 @@ class MihomeMessageSensor(MiCoordinatorEntity, BaseEntity, RestoreEntity):
                 self._attr_native_value = f'{con}: {tit}'
             else:
                 self._attr_native_value = tit
-            logger = _LOGGER.info if old != self._attr_native_value else _LOGGER.debug
-            logger('New xiaomi message for %s: %s', self.cloud.user_id, self._attr_native_value)
         tim = msg.get('ctime')
         params = msg.get('params', {})
         body = params.get('body', {})
@@ -634,14 +632,10 @@ class MihomeMessageSensor(MiCoordinatorEntity, BaseEntity, RestoreEntity):
             break
         if not mls:
             if not self._has_none_message:
-                # Only raise a warning if there was a failure obtaining the xiaomi message
-                # Otherwise, a warning will show anytime that there are simply no messages waiting
-                code = res.get('code')
-                message = res.get('message')
-                if code == 0 and message == 'ok':
-                    _LOGGER.debug('Get xiaomi message for %s failed: %s', self.cloud.user_id, res)
+                if res.get('code') == 0 and res.get('message') == 'ok':
+                    _LOGGER.debug('No new Xiaomi messages')
                 else:
-                    _LOGGER.warning('Get xiaomi message for %s failed: %s', self.cloud.user_id, res)
+                    _LOGGER.warning('Unable to retrieve Xiaomi messages')
             self._has_none_message = True
         if msg:
             await self.async_set_message(msg)
@@ -692,10 +686,6 @@ class MihomeSceneHistorySensor(MiCoordinatorEntity, BaseEntity, RestoreEntity):
             if ts := attrs.get('ts'):
                 attrs['timestamp'] = datetime.fromtimestamp(ts, local_zone()) if ts else None
 
-            _LOGGER.debug(
-                'xiaomi scene history %s %d, async_added_to_hass restore state: state= %s attrs= %s',
-                self.cloud.user_id, self.home_id, restored_dict.get('state'), attrs,
-            )
             self._attr_native_value = restored_dict.get('state')
             self._attr_extra_state_attributes.update(attrs)
 
@@ -740,7 +730,6 @@ class MihomeSceneHistorySensor(MiCoordinatorEntity, BaseEntity, RestoreEntity):
 
     async def async_set_message(self, msg):
         self._attr_native_value = msg.get('name')
-        _LOGGER.debug('New xiaomi scene history for %s %d: %s', self.cloud.user_id, self.home_id, self._attr_native_value)
 
         old = self._attr_extra_state_attributes or {}
         self._attr_extra_state_attributes.update({**msg, 'prev_value': old.get('name'), 'prev_scene_id': old.get('scene_id')})
@@ -757,19 +746,13 @@ class MihomeSceneHistorySensor(MiCoordinatorEntity, BaseEntity, RestoreEntity):
         messages = [self.trim_message(msg) for msg in (res.get('result') or {}).get('history') or []]
         if not messages:
             if not self._has_none_message:
-                _LOGGER.info('Get xiaomi scene history for %s %d failed: %s', self.cloud.user_id, self.home_id, res)
+                _LOGGER.debug('No Xiaomi scene history available')
 
             self._has_none_message = True
             return {}
 
         messages.sort(key=cmp_to_key(self._cmp_message), reverse=False)
-        _LOGGER.debug(
-            'Get xiaomi scene history for %s %d success: prev_timestamp= %d prev_scene_id= %s messages= %s,',
-            self.cloud.user_id, self.home_id,
-            self._attr_extra_state_attributes.get('ts') or 0,
-            self._attr_extra_state_attributes.get('scene_id') or '',
-            messages,
-        )
+        _LOGGER.debug('Received %d Xiaomi scene history entries', len(messages))
 
         must_after = int(time.time()) - self.MESSAGE_TIMEOUT
         for msg in messages:

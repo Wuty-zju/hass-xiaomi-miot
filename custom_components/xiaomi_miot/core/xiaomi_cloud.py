@@ -379,7 +379,7 @@ class MiotCloud(micloud.MiCloud):
             params['data'] = self.json_encode(data)
         raise_timeout = kwargs.pop('raise_timeout', None)
         raw = kwargs.pop('raw', self.sid != 'xiaomiio')
-        rsp = err = None
+        endpoint = api.partition('?')[0]
         try:
             if raw:
                 rsp = await self.hass.async_add_executor_job(
@@ -392,44 +392,36 @@ class MiotCloud(micloud.MiCloud):
                     partial(self.request, self.get_api_url(api), params, **kwargs)
                 )
             rdt = json.loads(rsp)
-            if debug:
-                _LOGGER.debug(
-                    'Request miot api: %s %s result: %s',
-                    api, data, rsp,
-                )
             self.attrs['timeouts'] = 0
-        except asyncio.TimeoutError as exc:
+        except asyncio.TimeoutError:
             self._manual_scene_cloud_status(api, False)
             if raise_timeout:
-                raise exc
-            self.attrs.setdefault('timeouts', 0)
-            self.attrs['timeouts'] += 1
-            if 5 < self.attrs['timeouts'] <= 10:
-                _LOGGER.error('Request xiaomi api: %s %s timeout, exception: %s', api, data or {}, exc)
-            elif self.attrs['timeouts'] <= 5:
-                _LOGGER.warning('Request xiaomi api: %s timeout (%s times)', api, self.attrs['timeouts'])
+                raise
+            count = self.attrs.get('timeouts', 0) + 1
+            self.attrs['timeouts'] = count
+            if count <= 10:
+                log = _LOGGER.warning if count <= 5 else _LOGGER.error
+                log('Request xiaomi api: %s timeout (%s times)', endpoint, count)
             return None
         except (aiohttp.ClientConnectionError, requests.exceptions.ConnectionError,
                 requests.exceptions.Timeout):
             self._manual_scene_cloud_status(api, False)
             raise
-        except (TypeError, ValueError) as exc:
+        except (TypeError, ValueError):
             rdt = None
-            err = exc
         code = rdt.get('code') if isinstance(rdt, dict) else None
-        scene_request = api.startswith(MANUAL_SCENE_API + '/')
+        # Never log request data, response bodies or arbitrary server messages.
+        status = code if type(code) is int else 'unknown'
         if code == 3:
             self._logout()
-            if scene_request:
-                _LOGGER.warning('Xiaomi manual scene authorization rejected')
-            else:
-                _LOGGER.warning('Unauthorized while request to %s, response: %s, logged out.', api, rsp)
+            _LOGGER.warning('Unauthorized request to %s, logged out.', endpoint)
         elif code or not rdt:
-            if scene_request:
-                _LOGGER.debug('Xiaomi manual scene response unavailable, code=%s', code)
-            else:
-                fun = _LOGGER.info if rdt else _LOGGER.warning
-                fun('Request xiaomi api: %s %s failed, response: %s', api, data, rsp, exc_info=err)
+            log = _LOGGER.info if rdt else _LOGGER.warning
+            if api.startswith(MANUAL_SCENE_API + '/'):
+                log = _LOGGER.debug
+            log('Request xiaomi api: %s failed, code=%s', endpoint, status)
+        elif debug:
+            _LOGGER.debug('Request miot api: %s code=%s', endpoint, status)
         if cloud_response_ok(rdt):
             self._manual_scene_cloud_status(api, True)
         return rdt
@@ -1284,10 +1276,8 @@ class MiotCloud(micloud.MiCloud):
             }
             response = self.session.post(url, data=post_data, timeout=timeout)
             return response.text
-        except requests.exceptions.HTTPError as exc:
-            _LOGGER.error('Error while executing request to %s: %s', url, exc)
-        except MiCloudException as exc:
-            _LOGGER.error('Error while decrypting response of request to %s: %s', url, exc)
+        except (requests.exceptions.HTTPError, MiCloudException) as exc:
+            _LOGGER.error('Xiaomi request to %s failed: %s', url.partition('?')[0], type(exc).__name__)
 
     async def async_request_rc4_api(self, api, params: dict, method='POST', **kwargs):
         url = self.get_api_url(api)
@@ -1303,15 +1293,11 @@ class MiotCloud(micloud.MiCloud):
         else:
             response = await session.post(url, data=params, timeout=timeout, headers=headers)
         rsp = await response.text()
-        if not rsp or 'error' in rsp or 'invalid' in rsp:
-            _LOGGER.warning('Error while executing request to %s: %s', url, rsp or response.status)
-        elif 'message' not in rsp:
-            try:
-                signed_nonce = self.signed_nonce(params['_nonce'])
-                rsp = MiotCloud.decrypt_data(signed_nonce, rsp)
-            except ValueError:
-                _LOGGER.warning('Error while decrypting response of request to %s :%s', url, rsp)
-        return rsp
+        # A plain JSON envelope is already readable. Words such as "error"
+        # can also occur inside an opaque response and are not status flags.
+        if not rsp or rsp.lstrip().startswith(('{', '[')):
+            return rsp
+        return MiotCloud.decrypt_data(self.signed_nonce(params['_nonce']), rsp)
 
     def request_raw(self, url, data=None, method='GET', **kwargs):
         self.session = self.api_session()
@@ -1322,14 +1308,10 @@ class MiotCloud(micloud.MiCloud):
             response = self.session.request(method, url, **kwargs)
             if response.status_code == 401:
                 self._logout()
-                _LOGGER.warning('Unauthorized while executing request to %s, logged out.', url)
-            rsp = response.text
-            if not rsp or 'error' in rsp or 'invalid' in rsp:
-                log = _LOGGER.info if 'remote/ubus' in url else _LOGGER.warning
-                log('Error while executing request to %s: %s', url, rsp or response.status_code)
-            return rsp
-        except requests.exceptions.HTTPError as exc:
-            _LOGGER.warning('Error while executing request to %s: %s', url, exc)
+                _LOGGER.warning('Unauthorized request to %s, logged out.', url.partition('?')[0])
+            return response.text
+        except requests.exceptions.HTTPError:
+            _LOGGER.warning('Xiaomi HTTP request to %s failed', url.partition('?')[0])
         return None
 
     def get_api_by_host(self, host, api=''):

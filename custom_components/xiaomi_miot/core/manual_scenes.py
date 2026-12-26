@@ -20,6 +20,7 @@ from .xiaomi_cloud import MiCloudException, manual_scene_id, normalize_manual_sc
 _LOGGER = logging.getLogger(__name__)
 REFRESH_INTERVAL = 600
 HOME_READ_CONCURRENCY = 3
+SCENE_REQUEST_ERRORS = (MiCloudException, ClientError, OSError, ValueError)
 
 
 def scene_key(scene):
@@ -192,7 +193,7 @@ class ManualScenes:
     async def _refresh(self):
         try:
             await self._refresh_homes()
-        except (MiCloudException, ClientError, OSError, TimeoutError, ValueError):
+        except SCENE_REQUEST_ERRORS:
             _LOGGER.debug('Manual scene metadata refresh unavailable')
         finally:
             self._task = None
@@ -241,7 +242,7 @@ class ManualScenes:
                 try:
                     records = await self.cloud.async_get_manual_scene_home(home)
                     by_home[home_id] = self._parse_scenes(home, records)
-                except (MiCloudException, ClientError, OSError, TimeoutError, ValueError):
+                except SCENE_REQUEST_ERRORS:
                     incomplete = True
                     _LOGGER.debug('Manual scene home refresh unavailable; retaining scoped metadata')
 
@@ -283,7 +284,7 @@ class ManualScenes:
         try:
             if await self.async_execute(scene) is not True:
                 raise scene_error('scene_failed')
-        except (MiCloudException, ClientError, OSError, TimeoutError, ValueError) as exc:
+        except SCENE_REQUEST_ERRORS as exc:
             raise scene_error('scene_result_unknown') from exc
         finally:
             self._executions.pop(key, None)
