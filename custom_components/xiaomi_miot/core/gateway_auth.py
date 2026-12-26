@@ -50,13 +50,14 @@ async def _read_api_response(response, operation: str) -> dict:
         result = json.loads(await response.text())
     except (ValueError, UnicodeError) as exc:
         status = response.headers.get('X-Xiaomi-Status-Code')
-        reason = f'Xiaomi status {status}' if status else 'invalid response'
+        reason = f'Xiaomi status {status}' if status and status.isdecimal() else 'invalid response'
         raise GatewayAuthorizationError(f'{operation}: {reason}') from exc
-    if not isinstance(result, dict) or result.get('code') != 0:
-        code = result.get('code') if isinstance(result, dict) else None
-        error = result.get('error') if isinstance(result, dict) else None
+    if not isinstance(result, dict) or type(result.get('code')) is not int:
+        raise GatewayAuthorizationError(f'{operation}: invalid response')
+    if result['code'] != 0 or result.get('error'):
+        error = result.get('error')
         detail = f', error {error}' if type(error) is int else ''
-        raise GatewayAuthorizationError(f'{operation}: Xiaomi code {code}{detail}')
+        raise GatewayAuthorizationError(f"{operation}: Xiaomi code {result['code']}{detail}")
     return result
 
 
@@ -133,11 +134,21 @@ async def exchange_token(session, region: str, client_id: str,
                            timeout=30) as response:
         result = await _read_api_response(response, 'OAuth token request')
     token = result.get('result')
-    if not isinstance(token, dict) or not all(
-        token.get(key) for key in ('access_token', 'refresh_token', 'expires_in')
-    ):
+    if not isinstance(token, dict):
         raise GatewayAuthorizationError('OAuth token response invalid')
-    return {**token, 'expires_at': time.time() + int(token['expires_in']) * 0.7}
+    # Refreshing a token must not replace the stored account or certificate.
+    grant = {key: token.get(key) for key in ('access_token', 'refresh_token')}
+    if not all(isinstance(value, str) and value.strip() for value in grant.values()):
+        raise GatewayAuthorizationError('OAuth token response invalid')
+    lifetime = token.get('expires_in')
+    try:
+        seconds = int(lifetime) if type(lifetime) in (str, int) else 0
+        if seconds <= 0:
+            raise ValueError
+        grant['expires_at'] = time.time() + seconds * 0.7
+    except (ValueError, OverflowError) as exc:
+        raise GatewayAuthorizationError('OAuth token lifetime invalid') from exc
+    return grant
 
 
 async def issue_gateway_certificate(session, region: str, client_id: str,
