@@ -99,37 +99,44 @@ class GatewayDiscovery:
         self._notify()
         self._watchers.clear()
 
-    def _service_changed(self, zeroconf, service_type, name, state):
+    def _service_changed(self, zeroconf, service_type, name, state_change):
         if self._closed:
             return
         if task := self._tasks.pop(name, None):
             task.cancel()
-        if state == ServiceStateChange.Removed:
-            old = self._by_service.pop(name, None)
-            self._notify(old.group_id if old else None)
-        else:
-            task = asyncio.create_task(self._refresh(service_type, name))
-            self._tasks[name] = task
-            task.add_done_callback(lambda done: self._refresh_done(name, done))
-
-    def _refresh_done(self, name, task):
-        if self._tasks.get(name) is task:
-            self._tasks.pop(name, None)
-        if not task.cancelled():
-            if error := task.exception():
-                _LOGGER.debug('Gateway discovery failed: %s', type(error).__name__)
-
-    async def _refresh(self, service_type, name):
+        if state_change == ServiceStateChange.Removed:
+            self._set_address(name, None)
+            return
         info = AsyncServiceInfo(service_type, name)
-        if await info.async_request(self._zeroconf, timeout=3000) and not self._closed:
-            address = parse_gateway_service(info)
-            if address is not None:
-                old = self._by_service.get(name)
-                self._by_service[name] = address
-                if old != address:
-                    if old and old.group_id != address.group_id:
-                        self._notify(old.group_id)
-                    self._notify(address.group_id)
+        task = asyncio.create_task(info.async_request(self._zeroconf, timeout=3000))
+        self._tasks[name] = task
+        task.add_done_callback(lambda done: self._refresh_done(name, info, done))
+
+    def _refresh_done(self, name, info, task):
+        # A superseded resolver may complete despite cancellation.
+        current = self._tasks.get(name) is task
+        if current:
+            self._tasks.pop(name, None)
+        if task.cancelled():
+            return
+        if error := task.exception():
+            _LOGGER.debug('Gateway discovery failed: %s', type(error).__name__)
+        elif current and not self._closed and task.result():
+            self._set_address(name, parse_gateway_service(info))
+
+    def _set_address(self, name, address):
+        """Revoke a withdrawn endpoint, including loss of the MQTT capability."""
+        old = self._by_service.get(name)
+        if old == address:
+            return
+        if address is None:
+            self._by_service.pop(name)
+        else:
+            self._by_service[name] = address
+        if old and (not address or old.group_id != address.group_id):
+            self._notify(old.group_id)
+        if address:
+            self._notify(address.group_id)
 
     def for_group(self, group_id: str) -> GatewayAddress | None:
         """Find a gateway for one exact home group."""

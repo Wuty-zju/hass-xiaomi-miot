@@ -1,10 +1,11 @@
 """Offline validation of central-gateway mDNS advertisements."""
 
-import base64
 import asyncio
+import base64
 from types import SimpleNamespace
-from unittest.mock import Mock, patch, AsyncMock
+from unittest.mock import AsyncMock, Mock, patch
 
+import pytest
 from zeroconf import ServiceStateChange
 
 from custom_components.xiaomi_miot.core.gateway_discovery import (
@@ -71,13 +72,19 @@ async def test_close_cancels_pending_discovery_and_prevents_late_addition():
     assert await discovery.wait_for_group('missing') is None
 
 
-async def test_removed_service_cancels_its_pending_refresh():
+@pytest.mark.parametrize('late_reply', [False, True])
+async def test_removed_service_cancels_its_pending_refresh(late_reply):
     discovery = GatewayDiscovery(None)
     started = asyncio.Event()
 
     async def resolve(*args, **kwargs):
         started.set()
-        await asyncio.Event().wait()
+        try:
+            await asyncio.Future()
+        except asyncio.CancelledError:
+            if late_reply:
+                return True  # The resolver may already have received a response.
+            raise
 
     advertisement = _advertisement()
     advertisement.async_request = resolve
@@ -87,7 +94,7 @@ async def test_removed_service_cancels_its_pending_refresh():
         task = discovery._tasks['test-service']
         discovery._service_changed(None, SERVICE_TYPE, 'test-service', ServiceStateChange.Removed)
         await asyncio.gather(task, return_exceptions=True)
-    assert task.cancelled()
+    assert task.cancelled() is not late_reply
     assert not discovery.gateways
     await discovery.close()
 
@@ -99,17 +106,31 @@ async def test_group_watch_notifies_changed_endpoint_and_removal_without_waiting
     discovery.watch('other', unrelated)
     info = _advertisement()
     info.async_request = AsyncMock(return_value=True)
+
+    async def update():
+        # Zeroconf dispatches keyword arguments, not positional arguments.
+        discovery._service_changed(zeroconf=None, service_type=SERVICE_TYPE,
+                                   name='service', state_change=ServiceStateChange.Updated)
+        await discovery._tasks['service']
+
     with patch('custom_components.xiaomi_miot.core.gateway_discovery.AsyncServiceInfo', return_value=info):
-        await discovery._refresh(SERVICE_TYPE, 'service')
+        await update()
         notify.assert_called_once()
-        await discovery._refresh(SERVICE_TYPE, 'service')
+        await update()
         assert notify.call_count == 1  # Unchanged periodic advertisement.
         info.parsed_addresses = lambda version: ['192.0.2.11']
-        await discovery._refresh(SERVICE_TYPE, 'service')
-    assert notify.call_count == 2
-    unrelated.assert_not_called()
+        await update()
+        assert notify.call_count == 2
+        info.async_request.return_value = False
+        await update()
+        assert discovery.gateways  # A timeout is not a confirmed withdrawal.
+        info.async_request.return_value = True
+        info.properties = _advertisement(mqtt=False).properties
+        await update()
+        assert not discovery.gateways
     discovery._service_changed(None, SERVICE_TYPE, 'service', ServiceStateChange.Removed)
     assert notify.call_count == 3 and discovery.for_group('0102030405060708') is None
+    unrelated.assert_not_called()
     unsubscribe()
     await discovery.close()
     assert notify.call_count == 3 and not discovery._watchers
