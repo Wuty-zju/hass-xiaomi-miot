@@ -77,6 +77,21 @@ async def test_scene_routing_success(buttons, mode, local_calls, cloud_calls):
         backend.qualify.assert_not_awaited()
 
 
+@pytest.mark.parametrize('source', ['independent', 'reuse'])
+async def test_cloud_outage_keeps_qualified_local_route_but_disables_fallback(buttons, source):
+    button, cloud, _, snapshot = await buttons(source=source)
+    button.manager.cloud_status(False)
+    assert button.available and button.icon == 'mdi:hub-outline'
+    await button.async_press()
+    snapshot.run.assert_awaited_once_with(SCENE)
+
+    snapshot.run.side_effect = GatewayUnavailable('not sent')
+    with pytest.raises(HomeAssistantError) as exc:
+        await button.async_press()
+    assert exc.value.translation_key == 'scene_unavailable'
+    cloud.async_run_manual_scene.assert_not_awaited()
+
+
 async def test_auto_falls_back_only_before_local_dispatch(buttons):
     button, cloud, backend, snapshot = await buttons()
     snapshot.run.side_effect = GatewayUnavailable('known not sent')

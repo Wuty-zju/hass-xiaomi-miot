@@ -80,25 +80,6 @@ def manual_scene_id(value):
     return str(value)
 
 
-def normalize_manual_scene(scene, home_id, owner_uid, home_name=''):
-    """Validate scope before attaching the requesting home's metadata."""
-    if not isinstance(scene, dict):
-        raise MiCloudException('Xiaomi manual scene record is invalid')
-    scene_id = manual_scene_id(scene.get('scene_id'))
-    name = scene.get('scene_name')
-    if not isinstance(name, str) or not name.strip():
-        raise MiCloudException('Xiaomi manual scene name is invalid')
-    for field, expected in (('home_id', home_id), ('owner_uid', owner_uid)):
-        if field in scene and manual_scene_id(scene[field]) != expected:
-            raise MiCloudException('Xiaomi manual scene scope does not match')
-    result = {'scene_id': scene_id, 'scene_name': name,
-              'home_id': home_id, 'owner_uid': owner_uid,
-              'home_name': home_name if isinstance(home_name, str) else ''}
-    if scene.get('room_id') is not None:
-        result['room_id'] = manual_scene_id(scene['room_id'])
-    return result
-
-
 class MiotCloud(micloud.MiCloud):
     user_id = None
     cuser_id = None
@@ -432,8 +413,8 @@ class MiotCloud(micloud.MiCloud):
         if api == f'{MANUAL_SCENE_API}/GetManualSceneList':
             return
         entry = getattr(self, 'hass_entry', None)
-        manager = getattr(entry, 'manual_scenes', None) if entry is not None else None
-        if manager is not None:
+        manager = getattr(entry, 'manual_scenes', None)
+        if manager is not None and manager.cloud is self:
             manager.cloud_status(available)
 
     async def async_get_device(self, mac=None, host=None):
@@ -493,7 +474,7 @@ class MiotCloud(micloud.MiCloud):
                 has_more = result.get('has_more') and start_did
         return list(devices.values())
 
-    async def get_home_devices(self, raise_timeout: bool = False, *, strict=False):
+    async def get_home_devices(self, raise_timeout: bool = False, *, strict: bool = False):
         rdt = await self.async_request_api('v2/homeroom/gethome_merged', {
             'fg': True,
             'fetch_share': True,
@@ -637,7 +618,7 @@ class MiotCloud(micloud.MiCloud):
             raise MiCloudException('Xiaomi manual scene response is invalid')
         # A message fragment alone must never replay a side-effecting request.
         code = rdt.get('code')
-        if type(code) is int and code in (2, 3) and rdt.get('result') is None:
+        if type(code) is int and code in (2, 3) and 'error' not in rdt and rdt.get('result') is None:
             if await self.async_check_auth(notify=True):
                 rdt = await self.async_request_api(api, data, debug=False, timeout=20) or {}
         if not cloud_response_ok(rdt) or 'result' not in rdt:
