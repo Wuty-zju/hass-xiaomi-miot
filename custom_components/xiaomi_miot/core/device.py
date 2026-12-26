@@ -43,6 +43,7 @@ from .utils import (
     get_value,
     DeviceException,
     is_offline_exception,
+    cloud_property_fresh,
     latest_cloud_property,
     normalize_power_cost_value,
     power_cost_decreased,
@@ -1738,11 +1739,9 @@ class Device(CustomConfigHelper):
             self.log.warning('Invalid cloud property record response: %s', attr)
         observations = self.data.setdefault('_cloud_record_observations', {})
         previous = observations.get(attr)
-        changed = False
         if observation and (not previous or observation['timestamp'] > previous['timestamp']):
             observations[attr] = observation
             self.props[attr] = observation['value']
-            changed = True
         elif observation and previous and observation['timestamp'] == previous['timestamp']:
             if observation['value'] != previous['value']:
                 self.log.warning('Conflicting cloud property record: %s, time=%s', attr, observation['timestamp'])
@@ -1750,10 +1749,11 @@ class Device(CustomConfigHelper):
         if not observation:
             return
         max_age = self.custom_config_integer('miio_cloud_record_max_age', 900)
-        available = self.available and -60 <= now - observation['timestamp'] <= max_age
-        availability = self.data.setdefault('_cloud_record_available', {})
-        if changed or availability.get(attr) != available:
-            availability[attr] = available
+        # A restore can replace an expired poll with a newer observation.
+        status = (observation['timestamp'], self.available, cloud_property_fresh(observation, now, max_age))
+        published = self.data.setdefault('_cloud_record_status', {})
+        if published.get(attr) != status:
+            published[attr] = status
             self.dispatch(self.decode_attrs({attr: observation['value']}))
 
     @cached_property

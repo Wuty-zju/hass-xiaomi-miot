@@ -40,7 +40,7 @@ def test_order_duplicates_conflicts_and_future_boundary():
     expected = {'value': 1218, 'timestamp': 1000}
     assert latest_cloud_property(records, 1000, [400, 5000, 100]) == expected
     assert latest_cloud_property(records[::-1], 1000, [400, 5000, 100]) == expected
-    records.append(record(1200, 1000))
+    records.extend([record(1200, 1000), record(1218, 1000)])
     assert latest_cloud_property(records, 1000, [400, 5000, 100]) == {'value': 1177, 'timestamp': 900}
     assert latest_cloud_property([record(timestamp=1060)], 1000, [400, 5000, 100])['timestamp'] == 1060
 
@@ -187,11 +187,11 @@ async def test_unmapped_cloud_records_keep_existing_behavior(co2_device):
     assert 'raw' not in device.cloud.async_get_user_device_data.call_args.kwargs
 
 
-@pytest.mark.parametrize('offset,expected', [(-1, 1101), (0, 1101), (1, 1218)])
-async def test_restore_uses_newest_observation(hass, co2_device, offset, expected):
+@pytest.mark.parametrize('offset,expected', [(-1, 1101), (0, 1101), (1, 1218), (901, 1218)])
+async def test_restore_uses_newest_observation(hass, co2_device, freezer, offset, expected):
     device = co2_device
     sensor = make_sensor(device)
-    timestamp = int(dt.now().timestamp())
+    timestamp = int(dt.now().timestamp()) - max(offset, 0)
     await update(device, [record(1101, timestamp)])
     mock_restore_cache_with_extra_data(hass, [(State(sensor.entity_id, '1218'), {
         sensor.attr: 1218,
@@ -205,11 +205,16 @@ async def test_restore_uses_newest_observation(hass, co2_device, offset, expecte
     assert hass.states.get(sensor.entity_id).state == str(expected)
     assert device.props[sensor.conv.attr] == expected
     assert sensor.get_state()['source_timestamp'] == timestamp + max(offset, 0)
+    # A stale startup poll must not mask the later expiry of a fresher restore.
+    freezer.tick(901)
+    await update(device)
+    await hass.async_block_till_done()
+    assert hass.states.get(sensor.entity_id).state == 'unavailable'
     await component.async_remove_entity(sensor.entity_id)
 
 
 @pytest.mark.parametrize('age', [0, 901])
-async def test_restored_offline_device_recovers_without_co2_update(hass, co2_device, age):
+async def test_restored_offline_device_recovers_without_co2_update(hass, co2_device, freezer, age):
     device = co2_device
     device.available = False
     sensor = make_sensor(device)
@@ -228,6 +233,10 @@ async def test_restored_offline_device_recovers_without_co2_update(hass, co2_dev
     device.dispatch(device.decode_attrs({'environment.temperature': 24}))
     await hass.async_block_till_done()
     assert hass.states.get(sensor.entity_id).state == ('1218' if age == 0 else 'unavailable')
+    freezer.tick(901)
+    await update(device)
+    await hass.async_block_till_done()
+    assert hass.states.get(sensor.entity_id).state == 'unavailable'
     assert sensor.get_state()['source_timestamp'] == timestamp
     await component.async_remove_entity(sensor.entity_id)
 
