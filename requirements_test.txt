@@ -1,4 +1,6 @@
 pytest-homeassistant-custom-component
+# The HA 2026.10.4 test fixture patches habluetooth.util.recover_adapter, removed in v10.
+habluetooth<10
 construct>=2.10.68
 python-miio>=0.5.12
 micloud>=0.5
